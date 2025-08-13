@@ -1,0 +1,302 @@
+<!DOCTYPE html> 
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>3-PTO Belt Rate Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      display: flex;
+      margin: 0;
+      overflow: hidden;
+    }
+
+    .left-panel {
+      flex: 1;
+      padding: 20px;
+      overflow-y: auto;
+      max-height: 100vh;
+    }
+
+    .right-panel {
+      width: 350px;
+      background: #f4f4f4;
+      padding: 20px;
+      box-shadow: -2px 0 5px rgba(0,0,0,0.1);
+    }
+
+    canvas {
+      margin-bottom: 20px;
+    }
+
+    .battery {
+      width: 100%;
+      height: 50px;
+      border: 3px solid #444;
+      border-radius: 4px;
+      background: #eee;
+      margin: 20px 0;
+      position: relative;
+    }
+
+    .battery-level {
+      height: 100%;
+      width: 0%;
+      background-color: green;
+      transition: width 0.3s ease, background-color 0.3s ease;
+    }
+
+    .control-group {
+      margin: 10px 0;
+    }
+
+    label {
+      display: block;
+      margin-bottom: 5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="left-panel">
+    <canvas id="chart1" width="600" height="120"></canvas>
+    <canvas id="chart2" width="600" height="120"></canvas>
+    <canvas id="chart3" width="600" height="120"></canvas>
+  </div>
+
+  <div class="right-panel">
+    <h2>Battery</h2>
+    <div class="battery">
+      <div class="battery-level" id="batteryLevel"></div>
+    </div>
+    <p id="batteryStatus">0.0 / 15.0 kWh</p>
+
+    <div class="control-group">
+      <button onclick="resetBattery()">Reset Battery</button>
+    </div>
+
+    <div class="control-group">
+      <pre id="infoPanel">Waiting for data...</pre>
+    </div>
+  </div>
+
+  <script>
+    // Constants
+    const PTOs = [
+      { name: "PTO 1", r_body: [5, 0, 0], anchor: [10, 0, -10] },
+      { name: "PTO 2", r_body: [-5, 2.5, 0], anchor: [-10, 5, -10] },
+      { name: "PTO 3", r_body: [-5, -2.5, 0], anchor: [-10, -5, -10] }
+    ];
+
+    // State vars
+    let v_imu = [0, 0, 0]; // velocity estimate in world frame
+    let lastTimestamp = null;
+
+    // Setup charts
+    const charts = [];
+    const colors = ['#3b82f6', '#10b981', '#ef4444'];
+
+    // Setup battery
+    const batteryLevel = document.getElementById("batteryLevel");
+    const batteryStatus = document.getElementById("batteryStatus");
+    const infoPanel = document.getElementById("infoPanel");
+    const batteryCapacity = 15.0; // kWh
+    let batteryCharge = 0.0;
+
+
+    for(let i=0; i<3; i++) {
+      const ctx = document.getElementById(`chart${i+1}`).getContext('2d');
+      charts.push(new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: [],
+          datasets: [{
+            data: [],
+            borderColor: colors[i],
+            fill: false,
+            pointRadius: 0
+          }]
+        },
+        options: {
+          animation: false,
+          scales: {
+            x: { display: false },
+            y: {
+              beginAtZero: true,
+              suggestedMax: 2,
+              title: { display: true, text: 'Power (kW)' }
+            }
+          },
+          plugins: {
+            legend: { display: false }, // hide legend
+            title: {
+              display: true,
+              text: PTOs[i].name
+            }
+          }
+        }
+      }));
+    }
+
+    function updateBatteryDisplay() {
+      const level = (batteryCharge / batteryCapacity) * 100;
+      batteryLevel.style.width = level + "%";
+      batteryLevel.style.backgroundColor = level < 30 ? 'red' : level < 70 ? 'orange' : 'green';
+      batteryStatus.textContent = `${batteryCharge.toFixed(2)} / ${batteryCapacity.toFixed(1)} kWh`;
+    }
+
+    function resetBattery() {
+      batteryCharge = 0;
+      updateBatteryDisplay();
+      charts.forEach(chart => {
+        chart.data.labels = [];
+        chart.data.datasets[0].data = [];
+        chart.update();
+      });
+    }
+
+    // Vector math helpers
+    function cross(a, b) {
+      return [
+        a[1]*b[2] - a[2]*b[1],
+        a[2]*b[0] - a[0]*b[2],
+        a[0]*b[1] - a[1]*b[0]
+      ];
+    }
+
+    function quatRotate(q, v) {
+      const [w, x, y, z] = q;
+      const qv = [x, y, z];
+      let t = cross(qv, v).map(val => val * 2.0);
+      let c = cross(qv, t);
+      return [
+        v[0] + w * t[0] + c[0],
+        v[1] + w * t[1] + c[1],
+        v[2] + w * t[2] + c[2]
+      ];
+    }
+
+    function norm(v) {
+      return Math.sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    }
+
+    function unit(v) {
+      let n = norm(v);
+      return n > 1e-9 ? v.map(x => x / n) : [0,0,0];
+    }
+
+    // Simulation 
+    const maxPoints = 200; // number of points shown on the charts
+    let t = 0;
+
+    function fetchData() {
+      const dt = 0.05; // 20 Hz
+      t += dt;
+
+      const beltRates = [];
+      const frequencies = [0.2, 0.1, 0.3]; // Hz for each PTO
+      const amplitudes = [10, 9, 4];  // max belt rate (m/s)
+
+      for (let i = 0; i < 3; i++) {
+        let rate = amplitudes[i] * Math.sin(2 * Math.PI * frequencies[i] * t);
+
+        // Clamp negative belt rates to zero
+        if (rate < 0) rate = 0;
+
+        beltRates.push(rate);
+
+        // Update chart
+        const chart = charts[i];
+        chart.data.datasets[0].data.push(rate);
+        chart.data.labels.push('');
+        if (chart.data.datasets[0].data.length > maxPoints) {
+          chart.data.datasets[0].data.shift();
+          chart.data.labels.shift();
+        }
+        chart.update();
+      }
+
+      // Battery update
+      const totalBeltRate = beltRates.reduce((sum, rate) => sum + rate, 0);
+      const energy = totalBeltRate * (dt / 3600); // kWh per update
+      batteryCharge += energy;
+      if (batteryCharge > batteryCapacity) batteryCharge = batteryCapacity;
+      updateBatteryDisplay();
+
+      // Info panel
+      infoPanel.textContent = `Power (kW):\n` + 
+        PTOs.map((p,i) => `${p.name}: ${beltRates[i].toFixed(3)}`).join('\n');
+    }
+
+    setInterval(fetchData, 50); // 20 Hz
+
+    /*
+    async function fetchData() {
+    try {
+        const res = await fetch('http://172.16.94.130/data');
+        if (!res.ok) throw new Error('Network response was not ok');
+        const data = await res.json();
+
+        const q = data.q;            // quaternion [w,x,y,z]
+        const acc_body = data.acc;   // make sure matches your backend
+        const gyr_body = data.gyr;
+        const dt = data.dt || 0.05;
+
+        // Rotate acceleration to world frame & remove gravity (assumed Z up)
+        let acc_world = quatRotate(q, acc_body);
+        acc_world[2] -= 9.80665;
+
+        // Integrate velocity in world frame
+        v_imu = v_imu.map((val,i) => val + acc_world[i] * dt);
+
+        // Position of IMU in world frame assumed zero
+        const p_imu = [0, 0, 0];
+
+        // Rotate angular velocity to world frame
+        const omega_world = quatRotate(q, gyr_body);
+
+        const beltRates = [];
+        for(let i=0; i<PTOs.length; i++) {
+          const r_world = quatRotate(q, PTOs[i].r_body);
+          const p_pto = p_imu.map((val, idx) => val + r_world[idx]);
+          const v_pto = v_imu.map((val, idx) => val + cross(omega_world, r_world)[idx]);
+          
+          const dir = unit(p_pto.map((val, idx) => val - PTOs[i].anchor[idx]));
+          let beltRate = dir[0]*v_pto[0] + dir[1]*v_pto[1] + dir[2]*v_pto[2];
+
+          // Clamp negative belt rates to zero
+          if (beltRate < 0) beltRate = 0;
+
+          beltRates.push(beltRate);
+
+          // Update chart
+          const chart = charts[i];
+          chart.data.datasets[0].data.push(beltRate);
+          chart.data.labels.push('');
+          if(chart.data.datasets[0].data.length > maxPoints) {
+            chart.data.datasets[0].data.shift();
+            chart.data.labels.shift();
+          }
+          chart.update();
+        }
+
+        // Now sum clamped belt rates for battery energy
+        const totalBeltRate = beltRates.reduce((sum, rate) => sum + rate, 0);
+        const energy = totalBeltRate * (dt / 3600); // kWh per update
+        batteryCharge += energy;
+        if (batteryCharge > batteryCapacity) batteryCharge = batteryCapacity;
+        updateBatteryDisplay();
+
+        infoPanel.textContent = `Power (kW):\n` + 
+          PTOs.map((p,i) => `${p.name}: ${beltRates[i].toFixed(3)}`).join('\n');
+
+      } catch(err) {
+        infoPanel.textContent = "Error fetching data:\n" + err.message;
+      }
+    }
+
+    setInterval(fetchData, 50); // 20 Hz update */
+
+  </script>
+</body>
+</html>
